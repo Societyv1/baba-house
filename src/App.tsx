@@ -7,11 +7,13 @@ import { PropertyLandingPage } from './components/PropertyLandingPage';
 import { ResidentPortal } from './components/ResidentPortal';
 import { TechnicianPortal } from './components/TechnicianPortal';
 import { AdminPortal } from './components/AdminPortal';
+import { PlatformAdminPage } from './components/PlatformAdminPage';
 import type { AuthSession, Property, UserRole } from './types';
 
 type ParsedRoute =
   | { kind: 'marketplace' }
   | { kind: 'register_property' }
+  | { kind: 'platform_admin' }
   | { kind: 'property_landing'; slug: string }
   | { kind: 'property_portal'; slug: string; role: 'resident' | 'technician' | 'admin' };
 
@@ -19,6 +21,7 @@ function parsePath(pathname: string): ParsedRoute {
   const clean = pathname.replace(/\/+$/, '') || '/';
   if (clean === '/') return { kind: 'marketplace' };
   if (clean === '/register-property') return { kind: 'register_property' };
+  if (clean.toUpperCase() === '/ADMINBABA') return { kind: 'platform_admin' };
 
   const match = clean.match(/^\/p\/([^/]+)(?:\/(resident|tech|admin))?$/);
   if (match) {
@@ -41,6 +44,7 @@ export function App() {
   const [properties, setProperties] = useState<Property[]>([]);
   const [slugProperty, setSlugProperty] = useState<Property | null>(null);
   const [slugNotFound, setSlugNotFound] = useState(false);
+  const [suspendedInfo, setSuspendedInfo] = useState<{ name?: string; reason?: string; error?: string } | null>(null);
 
   // Guest Saved & Compare state
   const [savedIds, setSavedIds] = useState<string[]>(['lst_1']);
@@ -77,12 +81,25 @@ export function App() {
     if (!activeSlug) {
       setSlugProperty(null);
       setSlugNotFound(false);
+      setSuspendedInfo(null);
       return;
     }
     setSlugNotFound(false);
-    api<Property>(`/api/properties/slug/${encodeURIComponent(activeSlug)}`)
-      .then((prop) => {
-        setSlugProperty(prop);
+    setSuspendedInfo(null);
+    fetch(`/api/properties/slug/${encodeURIComponent(activeSlug)}`)
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 403 && data.suspended) {
+          setSlugProperty(null);
+          setSuspendedInfo({ name: data.name, reason: data.reason, error: data.error });
+          return;
+        }
+        if (!res.ok) {
+          setSlugProperty(null);
+          setSlugNotFound(true);
+          return;
+        }
+        setSlugProperty(data as Property);
         setSlugNotFound(false);
       })
       .catch(() => {
@@ -115,6 +132,21 @@ export function App() {
       bump();
     });
     evtSource.addEventListener('notification_created', bump);
+    evtSource.addEventListener('property_status_updated', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data);
+        if (parsed.payload?.subscription_status === 'suspended') {
+          setSuspendedInfo({
+            name: slugProperty.name,
+            reason: parsed.payload.suspended_reason,
+            error: 'เว็บไซต์โครงการนี้ถูกระงับการใช้งานชั่วคราว กรุณาติดต่อผู้ดูแลระบบ BABA HOUSE',
+          });
+          setSlugProperty(null);
+        }
+      } catch {
+        // ignore
+      }
+    });
 
     return () => evtSource.close();
   }, [slugProperty?.id]);
@@ -176,6 +208,10 @@ export function App() {
     });
   };
 
+  if (route.kind === 'platform_admin') {
+    return <PlatformAdminPage />;
+  }
+
   const isDarkTheme = isWhiteLabel && slugProperty?.theme_config?.mode === 'dark';
 
   return (
@@ -215,6 +251,31 @@ export function App() {
             }}
             onNavigate={navigate}
           />
+        )}
+
+        {isWhiteLabel && suspendedInfo && (
+          <div className="max-w-lg mx-auto px-4 py-16 text-center space-y-4">
+            <div className="w-16 h-16 rounded-2xl bg-rose-100 text-rose-700 flex items-center justify-center mx-auto text-3xl font-extrabold">
+              !
+            </div>
+            <h1 className="text-2xl font-extrabold text-rose-700">
+              {suspendedInfo.name ? `${suspendedInfo.name} — ` : ''}ถูกระงับการใช้งานชั่วคราว
+            </h1>
+            <p className="text-sm text-slate-600">{suspendedInfo.error}</p>
+            {suspendedInfo.reason && (
+              <p className="text-xs px-4 py-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 inline-block">
+                สาเหตุ: {suspendedInfo.reason}
+              </p>
+            )}
+            <div>
+              <button
+                onClick={() => navigate('/')}
+                className="px-5 py-2.5 rounded-xl bg-slate-900 text-white text-sm font-bold cursor-pointer"
+              >
+                กลับหน้าแรก Marketplace
+              </button>
+            </div>
+          </div>
         )}
 
         {isWhiteLabel && slugNotFound && (

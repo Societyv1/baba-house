@@ -89,6 +89,8 @@ export async function initDatabase() {
       common_fee_default REAL NOT NULL DEFAULT 500,
       pinned_announcement TEXT DEFAULT '',
       custom_domain TEXT DEFAULT '',
+      subscription_status TEXT NOT NULL DEFAULT 'active',
+      suspended_reason TEXT DEFAULT '',
       theme_config TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
@@ -270,4 +272,17 @@ export async function initDatabase() {
       FOREIGN KEY (property_id) REFERENCES properties(id) ON DELETE CASCADE
     );
   `);
+
+  // Safe migrations for existing SQLite & PostgreSQL databases
+  const migrations = [
+    "ALTER TABLE properties ADD COLUMN subscription_status TEXT NOT NULL DEFAULT 'active'",
+    "ALTER TABLE properties ADD COLUMN suspended_reason TEXT DEFAULT ''",
+  ];
+  for (const sql of migrations) {
+    try {
+      await db.execute(sql);
+    } catch {
+      // Column already exists
+    }
+  }
 }

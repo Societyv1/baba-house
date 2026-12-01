@@ -91,7 +91,7 @@ function safeUser(u) {
 }
 
 function requireAuth(allowedRoles, getPropertyId) {
-  return (req, res, next) => {
+  return async (req, res, next) => {
     const authHeader = req.headers.authorization || '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     const decoded = verifyAuthToken(token);
@@ -107,9 +107,32 @@ function requireAuth(allowedRoles, getPropertyId) {
     if (targetPropertyId && targetPropertyId !== decoded.propertyId) {
       return res.status(403).json({ error: 'ไม่อนุญาตให้เข้าถึงข้อมูลข้ามโครงการ (Property Isolation Violation)' });
     }
+    if (decoded.propertyId) {
+      const propStatus = await db.queryOne('SELECT subscription_status, suspended_reason FROM properties WHERE id = ?', [
+        decoded.propertyId,
+      ]);
+      if (propStatus?.subscription_status === 'suspended') {
+        return res.status(403).json({
+          suspended: true,
+          error: 'โครงการนี้ถูกระงับบริการชั่วคราว (ค้างชำระค่าบริการแพลตฟอร์ม)',
+          reason: propStatus.suspended_reason || '',
+        });
+      }
+    }
     req.auth = decoded;
     next();
   };
+}
+
+function requirePlatformAdmin(req, res, next) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const decoded = verifyAuthToken(token);
+  if (!decoded || decoded.role !== 'platform_admin') {
+    return res.status(401).json({ error: 'ต้องเข้าสู่ระบบ Super Admin ของแพลตฟอร์ม (/ADMINBABA)' });
+  }
+  req.platformAuth = decoded;
+  next();
 }
 
 async function dispatchNotifications(propertyId, userId, title, body) {
@@ -176,20 +199,86 @@ app.post('/api/upload', upload.single('file'), (req, res) => {
 
 // ---------- Properties (Multi-Tenant) ----------
 app.get('/api/properties', async (_req, res) => {
-  const rows = await db.query('SELECT * FROM properties ORDER BY created_at ASC');
+  const rows = await db.query("SELECT * FROM properties WHERE subscription_status = 'active' ORDER BY created_at ASC");
   res.json(rows.map((p) => ({ ...p, theme_config: parseJson(p.theme_config, {}) })));
 });
 
 app.get('/api/properties/:id', async (req, res) => {
   const row = await db.queryOne('SELECT * FROM properties WHERE id = ?', [req.params.id]);
   if (!row) return res.status(404).json({ error: 'ไม่พบโครงการ' });
+  if (row.subscription_status === 'suspended') {
+    return res.status(403).json({
+      suspended: true,
+      name: row.name,
+      reason: row.suspended_reason || 'ค้างชำระค่าบริการรายเดือน',
+      error: 'เว็บไซต์โครงการนี้ถูกระงับการใช้งานชั่วคราว กรุณาติดต่อผู้ดูแลระบบ BABA HOUSE',
+    });
+  }
   res.json({ ...row, theme_config: parseJson(row.theme_config, {}) });
 });
 
 app.get('/api/properties/slug/:slug', async (req, res) => {
   const row = await db.queryOne('SELECT * FROM properties WHERE slug = ?', [req.params.slug]);
   if (!row) return res.status(404).json({ error: 'ไม่พบโครงการนี้ในระบบ' });
+  if (row.subscription_status === 'suspended') {
+    return res.status(403).json({
+      suspended: true,
+      name: row.name,
+      reason: row.suspended_reason || 'ค้างชำระค่าบริการรายเดือน',
+      error: 'เว็บไซต์โครงการนี้ถูกระงับการใช้งานชั่วคราว กรุณาติดต่อผู้ดูแลระบบ BABA HOUSE',
+    });
+  }
   res.json({ ...row, theme_config: parseJson(row.theme_config, {}) });
+});
+
+// ---------- Platform Super-Admin (/ADMINBABA) ----------
+app.post('/api/platform-admin/login', authLimiter, (req, res) => {
+  const expectedPassword = process.env.PLATFORM_ADMIN_PASSWORD || 'BABA-OWNER-2026';
+  const { password } = req.body;
+  if (!password || String(password) !== expectedPassword) {
+    return res.status(401).json({ error: 'รหัสผ่าน Super Admin ไม่ถูกต้อง' });
+  }
+  const token = signAuthToken({ userId: 'platform_owner', role: 'platform_admin' });
+  res.json({ ok: true, token });
+});
+
+app.get('/api/platform-admin/properties', requirePlatformAdmin, async (_req, res) => {
+  const props = await db.query('SELECT * FROM properties ORDER BY created_at DESC');
+  const enriched = [];
+  for (const p of props) {
+    const admin = await db.queryOne("SELECT name, email, phone FROM users WHERE property_id = ? AND role = 'admin' LIMIT 1", [p.id]);
+    const roomCountRow = await db.queryOne('SELECT COUNT(*) as count FROM rooms WHERE property_id = ?', [p.id]);
+    const listingCountRow = await db.queryOne('SELECT COUNT(*) as count FROM listings WHERE property_id = ?', [p.id]);
+    enriched.push({
+      ...p,
+      theme_config: parseJson(p.theme_config, {}),
+      admin_name: admin?.name || '-',
+      admin_email: admin?.email || '-',
+      admin_phone: admin?.phone || '-',
+      room_count: Number(roomCountRow?.count || 0),
+      listing_count: Number(listingCountRow?.count || 0),
+    });
+  }
+  res.json(enriched);
+});
+
+app.patch('/api/platform-admin/properties/:id/status', requirePlatformAdmin, async (req, res) => {
+  const { subscription_status, suspended_reason = '' } = req.body;
+  if (!['active', 'suspended'].includes(subscription_status)) {
+    return res.status(400).json({ error: 'สถานะต้องเป็น active หรือ suspended เท่านั้น' });
+  }
+  const prop = await db.queryOne('SELECT * FROM properties WHERE id = ?', [req.params.id]);
+  if (!prop) return res.status(404).json({ error: 'ไม่พบโครงการ' });
+
+  await db.execute('UPDATE properties SET subscription_status = ?, suspended_reason = ? WHERE id = ?', [
+    subscription_status,
+    subscription_status === 'suspended' ? suspended_reason || 'ค้างชำระค่าบริการแพลตฟอร์ม' : '',
+    req.params.id,
+  ]);
+
+  const updated = await db.queryOne('SELECT * FROM properties WHERE id = ?', [req.params.id]);
+  broadcastEvent(req.params.id, 'property_status_updated', { subscription_status, suspended_reason });
+  res.json({ ...updated, theme_config: parseJson(updated.theme_config, {}) });
 });
 
 // B2B Onboarding
@@ -333,7 +422,7 @@ app.post('/api/auth/login', async (req, res) => {
 // ---------- Public Marketplace: Listings ----------
 app.get('/api/listings', async (req, res) => {
   const { property_id, location, type, deal_type, minPrice, maxPrice, minSize, maxSize, q, includeUnpublished } = req.query;
-  const conditions = [];
+  const conditions = ["p.subscription_status = 'active'"];
   const params = [];
 
   if (!includeUnpublished) conditions.push('l.is_published = 1');
