@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.env
+baba_house.db
+baba_house.db-shm
+baba_house.db-wal
+uploads/
